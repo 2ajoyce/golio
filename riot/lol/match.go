@@ -143,6 +143,21 @@ func (m *MatchClient) GetReplays(puuid string) (*MatchReplays, error) {
 	return &replays, nil
 }
 
+// GetMyReplays returns the replays for the player identified by the given access token
+func (m *MatchClient) GetMyReplays(accessToken string) (*MatchReplays, error) {
+	logger := m.logger().WithField("method", "GetMyReplays")
+	var replays MatchReplays
+	if err := m.c.Regional().GetInto(
+		endpointGetMyMatchReplays,
+		&replays,
+		internal.WithHeader("Authorization", "Bearer "+accessToken),
+	); err != nil {
+		logger.Debug(err)
+		return nil, err
+	}
+	return &replays, nil
+}
+
 func (m *MatchClient) logger() log.FieldLogger {
 	return m.c.Logger().WithField("category", "match")
 }

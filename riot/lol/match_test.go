@@ -446,3 +446,43 @@ func TestMatchClient_ConcurrentRouting(t *testing.T) {
 		assert.Equal(t, "americas.api.riotgames.com", req.URL.Host)
 	}
 }
+
+func TestMatchClient_GetMyReplays(t *testing.T) {
+	t.Parallel()
+	want := &MatchReplays{Total: 1, MatchFileURLs: []string{"replay1"}}
+	tests := []struct {
+		name    string
+		want    *MatchReplays
+		doer    internal.Doer
+		wantErr error
+	}{
+		{
+			name: "get response",
+			want: want,
+			doer: mock.NewJSONMockDoer(want, 200),
+		},
+		{
+			name:    "not found",
+			wantErr: api.ErrNotFound,
+			doer:    mock.NewStatusMockDoer(http.StatusNotFound),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				recorder := mock.NewRecordingDoer(tt.doer)
+				client := internal.NewClient(api.RegionEuropeWest, "API_KEY", recorder, logrus.StandardLogger())
+				got, err := (&MatchClient{c: client}).GetMyReplays("token")
+				require.Equal(t, err, tt.wantErr, fmt.Sprintf("want err %v, got %v", tt.wantErr, err))
+				if tt.wantErr == nil {
+					assert.Equal(t, tt.want, got)
+				}
+				req, ok := recorder.LastRequest()
+				require.True(t, ok)
+				assert.Equal(t, "europe.api.riotgames.com", req.URL.Host)
+				assert.Equal(t, "/lol/match/v5/matches/replays", req.URL.Path)
+				assert.Equal(t, "Bearer token", req.Header.Get("Authorization"))
+			},
+		)
+	}
+}
