@@ -13,3 +13,10 @@ type ActiveShard struct {
 	Game        string `json:"game"`
 	ActiveShard string `json:"activeShard"`
 }
+
+// AccountRegion contains information about the active region of a player
+type AccountRegion struct {
+	Puuid  string `json:"puuid"`
+	Game   string `json:"game"`
+	Region string `json:"region"`
+}

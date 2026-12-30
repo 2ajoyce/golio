@@ -235,3 +235,41 @@ func TestAccountClient_ConcurrentRouting(t *testing.T) {
 		assert.Equal(t, "asia.api.riotgames.com", req.URL.Host)
 	}
 }
+
+func TestAccountClient_GetActiveRegion(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		want    *AccountRegion
+		doer    internal.Doer
+		wantErr error
+	}{
+		{
+			name: "get response",
+			want: &AccountRegion{Puuid: "puuid-1", Game: "lol", Region: "euw1"},
+			doer: mock.NewJSONMockDoer(map[string]string{"puuid": "puuid-1", "game": "lol", "region": "euw1"}, 200),
+		},
+		{
+			name:    "not found",
+			wantErr: api.ErrNotFound,
+			doer:    mock.NewStatusMockDoer(http.StatusNotFound),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(
+			tt.name, func(t *testing.T) {
+				recorder := mock.NewRecordingDoer(tt.doer)
+				client := internal.NewClient(api.RegionEuropeWest, "API_KEY", recorder, logrus.StandardLogger())
+				got, err := (&Client{c: client}).GetActiveRegion("lol", "puuid-1")
+				require.Equal(t, err, tt.wantErr, fmt.Sprintf("want err %v, got %v", tt.wantErr, err))
+				if tt.wantErr == nil {
+					assert.Equal(t, tt.want, got)
+				}
+				req, ok := recorder.LastRequest()
+				require.True(t, ok)
+				assert.Equal(t, "europe.api.riotgames.com", req.URL.Host)
+				assert.Equal(t, "/riot/account/v1/region/by-game/lol/by-puuid/puuid-1", req.URL.Path)
+			},
+		)
+	}
+}

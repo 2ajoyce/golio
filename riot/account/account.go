@@ -68,6 +68,20 @@ func (ac *Client) GetActiveShard(game, puuid string) (*ActiveShard, error) {
 	return &activeShard, nil
 }
 
+// GetActiveRegion returns the active region for a player
+func (ac *Client) GetActiveRegion(game, puuid string) (*AccountRegion, error) {
+	logger := ac.logger().WithField("method", "GetActiveRegion")
+	var region AccountRegion
+	if err := ac.regionalClient().GetInto(
+		fmt.Sprintf(endpointActiveRegion, game, puuid),
+		&region,
+	); err != nil {
+		logger.Debug(err)
+		return nil, err
+	}
+	return &region, nil
+}
+
 // regionalClient routes account-v1 requests via a regional host without mutating ac.c.
 // Riot's account-v1 API only accepts americas, asia, and europe, so SEA regions route to asia.
 func (ac *Client) regionalClient() *internal.Client {
