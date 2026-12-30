@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -15,12 +18,13 @@ import (
 )
 
 const (
-	apiURLFormat      = "%s://%s.%s%s"
 	baseURL           = "api.riotgames.com"
 	scheme            = "https"
 	apiTokenHeaderKey = "X-Riot-Token"
 	logFieldMethod    = "method"
 	logFieldEndpoint  = "endpoint"
+	maxRateLimitRetry = 3
+	defaultRetryAfter = time.Second
 )
 
 // Client provides methods for communication with the Riot API.
@@ -29,6 +33,7 @@ type Client struct {
 	Region api.Region
 	APIKey string
 	Client Doer
+	sleep  func(time.Duration)
 }
 
 // NewClient returns a new client.
@@ -38,7 +43,25 @@ func NewClient(region api.Region, key string, client Doer, logger log.FieldLogge
 		Region: region,
 		APIKey: key,
 		Client: client,
+		sleep:  time.Sleep,
 	}
+}
+
+// WithRoute returns a shallow copy of the client targeting the given route without mutating c.
+func (c *Client) WithRoute(route api.Route) *Client {
+	cp := *c
+	cp.Region = api.Region(route)
+	return &cp
+}
+
+// Regional returns a shallow copy of the client routed via api.RegionToRoute without mutating c.
+// If c.Region has no mapped route (for example, it is already a route), the copy retains c.Region.
+func (c *Client) Regional() *Client {
+	if route, ok := api.RegionToRoute[c.Region]; ok {
+		return c.WithRoute(route)
+	}
+	cp := *c
+	return &cp
 }
 
 // GetInto processes a GET request and saves the response body into the given target.
@@ -54,6 +77,10 @@ func (c *Client) GetInto(endpoint string, target any, reqOptions ...RequestOptio
 		logger.Debug(err)
 		return err
 	}
+	if response.Body == nil {
+		return fmt.Errorf("no response body")
+	}
+	defer drainAndClose(response)
 	if err := json.NewDecoder(response.Body).Decode(target); err != nil {
 		logger.Debug(err)
 		return err
@@ -74,6 +101,10 @@ func (c *Client) PostInto(endpoint string, body, target any, reqOptions ...Reque
 		logger.Debug(err)
 		return err
 	}
+	if response.Body == nil {
+		return fmt.Errorf("no response body")
+	}
+	defer drainAndClose(response)
 	if err := json.NewDecoder(response.Body).Decode(target); err != nil {
 		logger.Debug(err)
 		return err
@@ -94,8 +125,12 @@ func (c *Client) Put(endpoint string, body any, reqOptions ...RequestOption) err
 		logger.Debug(err)
 		return err
 	}
-	_, err := c.DoRequest("PUT", endpoint, buf, reqOptions)
-	return err
+	response, err := c.DoRequest("PUT", endpoint, buf, reqOptions)
+	if err != nil {
+		return err
+	}
+	drainAndClose(response)
+	return nil
 }
 
 // Get processes a GET request.
@@ -130,48 +165,86 @@ func (c *Client) DoRequest(
 			logFieldEndpoint: endpoint,
 		},
 	)
-	request, err := c.NewRequest(method, endpoint, body, reqOptions...)
-	if err != nil {
-		logger.Debug(err)
-		return nil, err
-	}
-	response, err := c.Client.Do(request)
-	if err != nil {
-		logger.Debug(err)
-		return nil, err
-	}
-	if response.StatusCode == http.StatusServiceUnavailable {
-		logger.Info("service unavailable, retrying")
-		time.Sleep(time.Second)
-		response, err = c.Client.Do(request)
+	var bodyBytes []byte
+	if body != nil {
+		var err error
+		bodyBytes, err = io.ReadAll(body)
 		if err != nil {
 			logger.Debug(err)
 			return nil, err
 		}
 	}
-	if response.StatusCode == http.StatusTooManyRequests {
-		retry := response.Header.Get("Retry-After")
-		seconds, err := strconv.Atoi(retry)
+	var retries retryState
+	for {
+		response, err := c.send(method, endpoint, bodyBytes, reqOptions)
 		if err != nil {
 			logger.Debug(err)
 			return nil, err
 		}
-		logger.Infof("rate limited, waiting %d seconds", seconds)
-		time.Sleep(time.Duration(seconds) * time.Second)
-		return c.DoRequest(method, endpoint, body, reqOptions)
-	}
-	if response.StatusCode < 200 || response.StatusCode > 299 {
-		logger.Debugf("error response: %v", response.Status)
-		err, ok := api.StatusToError[response.StatusCode]
-		if !ok {
-			err = api.Error{
-				Message:    api.ErrMsgUnknown,
-				StatusCode: response.StatusCode,
-			}
+		if wait, retry := retries.next(response); retry {
+			drainAndClose(response)
+			logger.Infof("request failed with %d, retrying in %s", response.StatusCode, wait)
+			c.sleepDuration(wait)
+			continue
 		}
+		if response.StatusCode < 200 || response.StatusCode > 299 {
+			drainAndClose(response)
+			logger.Debugf("error response: %v", response.Status)
+			return nil, statusError(response.StatusCode)
+		}
+		return response, nil
+	}
+}
+
+// send builds a fresh request, so that the body can be replayed on retries, and performs it.
+func (c *Client) send(method, endpoint string, body []byte, reqOptions []RequestOption) (*http.Response, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	request, err := c.NewRequest(method, endpoint, bodyReader, reqOptions...)
+	if err != nil {
 		return nil, err
 	}
-	return response, nil
+	return c.Client.Do(request)
+}
+
+// retryState tracks the retries already spent on a single request.
+type retryState struct {
+	serviceUnavailableRetried bool
+	rateLimitRetries          int
+}
+
+// next reports whether the response should be retried and how long to wait before doing so.
+func (s *retryState) next(response *http.Response) (time.Duration, bool) {
+	switch {
+	case response.StatusCode == http.StatusServiceUnavailable && !s.serviceUnavailableRetried:
+		s.serviceUnavailableRetried = true
+		return defaultRetryAfter, true
+	case response.StatusCode == http.StatusTooManyRequests && s.rateLimitRetries < maxRateLimitRetry:
+		s.rateLimitRetries++
+		return parseRetryAfter(response.Header.Get("Retry-After")), true
+	}
+	return 0, false
+}
+
+// drainAndClose discards and closes the response body so that the connection can be reused.
+func drainAndClose(response *http.Response) {
+	if response.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+}
+
+func statusError(code int) error {
+	if err, ok := api.StatusToError[code]; ok {
+		return err
+	}
+	return api.Error{
+		Message:    api.ErrMsgUnknown,
+		StatusCode: code,
+	}
 }
 
 // NewRequest returns a new http.Request with necessary headers et.
@@ -184,7 +257,7 @@ func (c *Client) NewRequest(
 			logFieldEndpoint: endpoint,
 		},
 	)
-	request, err := http.NewRequest(method, fmt.Sprintf(apiURLFormat, scheme, c.Region, baseURL, endpoint), body)
+	request, err := http.NewRequest(method, c.buildURL(endpoint), body)
 	if err != nil {
 		logger.Debug(err)
 		return nil, err
@@ -195,6 +268,98 @@ func (c *Client) NewRequest(
 		opt(request)
 	}
 	return request, nil
+}
+
+func (c *Client) buildURL(endpoint string) string {
+	rawPath, rawQuery, hasQuery := strings.Cut(endpoint, "?")
+	if rawPath != "" && !strings.HasPrefix(rawPath, "/") {
+		rawPath = "/" + rawPath
+	}
+	pathVal, escapedPath := escapePath(rawPath)
+	u := url.URL{
+		Scheme: scheme,
+		Host:   fmt.Sprintf("%s.%s", c.Region, baseURL),
+		Path:   pathVal,
+	}
+	if escapedPath != pathVal {
+		u.RawPath = escapedPath
+	}
+	if hasQuery && rawQuery != "" {
+		u.RawQuery = encodeQuery(rawQuery)
+	}
+	return u.String()
+}
+
+func escapePath(rawPath string) (pathVal, escapedPath string) {
+	if rawPath == "" {
+		return "", ""
+	}
+	segments := strings.Split(rawPath, "/")
+	pathSegs := make([]string, len(segments))
+	rawSegs := make([]string, len(segments))
+	for i, seg := range segments {
+		if strings.Contains(seg, "%") {
+			if unescaped, err := url.PathUnescape(seg); err == nil {
+				check := url.URL{Path: unescaped, RawPath: seg}
+				if check.EscapedPath() == seg {
+					pathSegs[i] = unescaped
+					rawSegs[i] = seg
+					continue
+				}
+			}
+		}
+		pathSegs[i] = seg
+		rawSegs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(pathSegs, "/"), strings.Join(rawSegs, "/")
+}
+
+func encodeQuery(rawQuery string) string {
+	values := url.Values{}
+	var bareKeys []string
+	for _, part := range strings.Split(rawQuery, "&") {
+		if part == "" {
+			continue
+		}
+		key, val, hasVal := strings.Cut(part, "=")
+		k, err := url.QueryUnescape(key)
+		if err != nil {
+			k = key
+		}
+		if !hasVal {
+			bareKeys = append(bareKeys, url.QueryEscape(k))
+			continue
+		}
+		v, err := url.QueryUnescape(val)
+		if err != nil {
+			v = val
+		}
+		values.Add(k, v)
+	}
+	encoded := values.Encode()
+	if len(bareKeys) == 0 {
+		return encoded
+	}
+	if encoded == "" {
+		return strings.Join(bareKeys, "&")
+	}
+	return encoded + "&" + strings.Join(bareKeys, "&")
+}
+
+func parseRetryAfter(value string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds <= 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+		return defaultRetryAfter
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (c *Client) sleepDuration(d time.Duration) {
+	if c.sleep != nil {
+		c.sleep(d)
+		return
+	}
+	time.Sleep(d)
 }
 
 // Logger returns a logger with client specific fields set.
