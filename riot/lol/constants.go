@@ -41,6 +41,7 @@ const (
 	endpointGetMatch                            = endpointMatchBase + "/matches/%s"
 	endpointGetMatchTimeline                    = endpointMatchBase + "/matches/%s/timeline"
 	endpointGetMatchReplays                     = endpointMatchBase + "/matches/by-puuid/%s/replays"
+	endpointGetMyMatchReplays                   = endpointMatchBase + "/matches/replays"
 	endpointSummonerBase                        = endpointBase + "/summoner/v4"
 	endpointGetSummonerByPUUID                  = endpointSummonerBase + "/summoners/by-puuid/%s"
 	endpointGetSummonerMe                       = endpointSummonerBase + "/summoners/me"

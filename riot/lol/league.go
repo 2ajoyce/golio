@@ -2,6 +2,7 @@ package lol
 
 import (
 	"fmt"
+	"strconv"
 
 	log "github.com/sirupsen/logrus"
 
@@ -57,11 +58,19 @@ func (l *LeagueClient) ListByPuuid(puuid string) ([]*LeagueItem, error) {
 	return leagues, nil
 }
 
-// ListPlayers returns all players with a league specified by its queue, tier and division
+// ListPlayers returns the first page of players with a league specified by its queue, tier and division
 func (l *LeagueClient) ListPlayers(queue queue, tier tier, division division) ([]*LeagueItem, error) {
-	logger := l.logger().WithField("method", "ListPlayers")
+	return l.ListPlayersWithPage(queue, tier, division, 1)
+}
+
+// ListPlayersWithPage returns players on the given page of a league specified by its queue, tier and division
+func (l *LeagueClient) ListPlayersWithPage(
+	queue queue, tier tier, division division, page int,
+) ([]*LeagueItem, error) {
+	logger := l.logger().WithField("method", "ListPlayersWithPage")
 	var leagues []*LeagueItem
-	if err := l.c.GetInto(fmt.Sprintf(endpointGetLeagues, queue, tier, division), &leagues); err != nil {
+	pageOpt := internal.WithQueryParam("page", strconv.Itoa(page))
+	if err := l.c.GetInto(fmt.Sprintf(endpointGetLeagues, queue, tier, division), &leagues, pageOpt); err != nil {
 		logger.Debug(err)
 		return nil, err
 	}

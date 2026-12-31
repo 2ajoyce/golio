@@ -13,10 +13,8 @@ import (
 func (ac *Client) GetByPUUID(puuid string) (*Account, error) {
 	logger := ac.logger().WithField("method", "GetByPUUID")
 	var account Account
-	c := *ac.c
-	c.Region = api.Region(api.RegionToRoute[c.Region])
 
-	if err := c.GetInto(
+	if err := ac.regionalClient().GetInto(
 		fmt.Sprintf(endpointGetByPUUID, puuid),
 		&account,
 	); err != nil {
@@ -30,10 +28,8 @@ func (ac *Client) GetByPUUID(puuid string) (*Account, error) {
 func (ac *Client) GetByRiotID(gameName, tagLine string) (*Account, error) {
 	logger := ac.logger().WithField("method", "GetByRiotID")
 	var account Account
-	c := *ac.c
-	c.Region = api.Region(api.RegionToRoute[c.Region])
 
-	if err := c.GetInto(
+	if err := ac.regionalClient().GetInto(
 		fmt.Sprintf(endpointGetByRiotID, gameName, tagLine),
 		&account,
 	); err != nil {
@@ -47,10 +43,7 @@ func (ac *Client) GetByRiotID(gameName, tagLine string) (*Account, error) {
 func (ac *Client) GetMe(accessToken string) (*Account, error) {
 	logger := ac.logger().WithField("method", "GetMe")
 	var account Account
-	c := *ac.c
-	c.Region = api.Region(api.RegionToRoute[c.Region])
-
-	if err := c.GetInto(
+	if err := ac.regionalClient().GetInto(
 		endpointGetMe,
 		&account,
 		internal.WithHeader("Authorization", "Bearer "+accessToken),
@@ -65,10 +58,7 @@ func (ac *Client) GetMe(accessToken string) (*Account, error) {
 func (ac *Client) GetActiveShard(game, puuid string) (*ActiveShard, error) {
 	logger := ac.logger().WithField("method", "GetActiveShard")
 	var activeShard ActiveShard
-	c := *ac.c
-	c.Region = api.Region(api.RegionToRoute[c.Region])
-
-	if err := c.GetInto(
+	if err := ac.regionalClient().GetInto(
 		fmt.Sprintf(endpointActiveShards, game, puuid),
 		&activeShard,
 	); err != nil {
@@ -76,6 +66,30 @@ func (ac *Client) GetActiveShard(game, puuid string) (*ActiveShard, error) {
 		return nil, err
 	}
 	return &activeShard, nil
+}
+
+// GetActiveRegion returns the active region for a player
+func (ac *Client) GetActiveRegion(game, puuid string) (*AccountRegion, error) {
+	logger := ac.logger().WithField("method", "GetActiveRegion")
+	var region AccountRegion
+	if err := ac.regionalClient().GetInto(
+		fmt.Sprintf(endpointActiveRegion, game, puuid),
+		&region,
+	); err != nil {
+		logger.Debug(err)
+		return nil, err
+	}
+	return &region, nil
+}
+
+// regionalClient routes account-v1 requests via a regional host without mutating ac.c.
+// Riot's account-v1 API only accepts americas, asia, and europe, so SEA regions route to asia.
+func (ac *Client) regionalClient() *internal.Client {
+	c := ac.c.Regional()
+	if api.Route(c.Region) == api.RouteSEA {
+		return c.WithRoute(api.RouteAsia)
+	}
+	return c
 }
 
 func (ac *Client) logger() log.FieldLogger {
